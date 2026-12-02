@@ -63,11 +63,11 @@ from typing import Any, Callable, Dict
 
 import numpy as np
 import pytest
+from deisa.analysis import MergeablePCA, PCASummary, local_pca, merge_pca, merge_tree
 from deisa.core.types import Window
 from utils import _make_callback
 
 from deisa.dask.deisa import Deisa
-from deisa.dask.mergeable_pca import MergeablePCA, PCASummary, local_pca, merge_pca, merge_tree
 from deisa.dask.precompute_analyzer import IncompatibleCallbackError
 
 # The registered array every test here works against: 12 samples over 6 features, split into 4 chunks of 3 rows.

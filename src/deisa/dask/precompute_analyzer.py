@@ -38,9 +38,9 @@ import textwrap
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
+from deisa.analysis import MergeablePCA as _PCAConstructor
 
 import dask.array as da
-from deisa.dask.mergeable_pca import MergeablePCA as _PCAConstructor
 from deisa.dask.task_branches import extract_reduction_hints
 
 logger = logging.getLogger(__name__)
@@ -161,7 +161,7 @@ class _PCAFitRequest:
 
 
 class _PCAFitted:
-    """Symbolic stand-in for a fitted :class:`~deisa.dask.mergeable_pca.MergeablePCA` inside a callback.
+    """Symbolic stand-in for a fitted :class:`~deisa.analysis.MergeablePCA` inside a callback.
 
     Attribute reads on it are allowed and inert (a callback legitimately wants ``components_`` / ``singular_values_`` /
     ``explained_variance_ratio_``), and it can be returned. What it does NOT do is silently compute anything: the
