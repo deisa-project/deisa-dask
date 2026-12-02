@@ -754,10 +754,17 @@ def _analyze_branch(callback: Callable, registered_arrays: Dict[str, Any]) -> Li
 def _build_pca_branch(pca_request: Dict[str, Any]) -> BranchSpec:
     """Build the ``pca`` :class:`BranchSpec` for one recorded ``MergeablePCA(...).fit(<registered array>)``.
 
-    The branch is deliberately a LENGTH-1 branch over the module-level :func:`_pca_branch_func` partial, so it reuses
+    The branch is deliberately a LENGTH-1 branch over a :func:`functools.partial` of the module-level
+    :func:`~deisa.analysis.local_pca_from_chunk`, so it reuses
     the existing bridge call site (:meth:`Bridge._execute_operations_on_chunk`, which is just
     ``branch.branch_func(chunk)``) unchanged. There is no chain to fold: the bridge's whole job is to decompose its own
     chunk, so there is nothing upstream of ``local_pca``.
+
+    The partial DEFERS ``chunk``: the estimator configuration is bound as keywords and the bridge supplies the chunk
+    positionally when it calls ``branch_func(chunk)``. Calling the target directly here would bind ``local_rank``
+    (usually ``None``) into the ``chunk`` slot and raise at registration time. A ``functools.partial`` over a
+    module-level target (never a closure) is also what keeps the branch pickle-safe: the HandshakeActor deserializes
+    branches in another process, and a closure raises ``AttributeError: Can't get local object`` there.
 
     The payload is the MERGEABLE summary, never the truncated public representation. That is the whole point: a summary
     truncated at the bridge to ``n_components`` cannot be merged, because the discarded directions are gone before the
@@ -772,11 +779,13 @@ def _build_pca_branch(pca_request: Dict[str, Any]) -> BranchSpec:
     """
     config: Dict[str, Any] = dict(pca_request["request"].config)
     array_name = str(pca_request["array_name"])
-    branch_func = local_pca_from_chunk(
-        config.get("local_rank"),
-        config.get("axis_names"),
-        config.get("feature_axes"),
-        config.get("sample_axes"),
+    axis_names = config.get("axis_names")
+    branch_func = functools.partial(
+        local_pca_from_chunk,
+        rank=config.get("local_rank"),
+        axis_names=None if axis_names is None else tuple(axis_names),
+        feature_axes=config.get("feature_axes"),
+        sample_axes=config.get("sample_axes"),
     )
     # ``deliver_direct=True`` and ``reduction_axes=()``: the PCA branch reads the registered chunk ITSELF and consumes
     # the WHOLE feature dimension, so it passes the same "the callback's own op can consume this delivery" gate every
