@@ -255,7 +255,7 @@ def make_precomputed_view(
       the callback was written against, not the reduced delivered shape.
     - ``:param pca_summary:`` The merged in-situ PCA delivery (:class:`~deisa.dask.branch.DeliveredPCA`, or a bare
       ``Delayed`` / ``PCASummary``), or ``None`` for a reduction-only callback. Stored as ``_deisa_pca_summary`` because
-      that is the attribute :meth:`~deisa.dask.mergeable_pca.MergeablePCA.fit` looks for.
+      that is the attribute :meth:`~deisa.analysis.MergeablePCA.fit` looks for.
     - ``:param registered_shape:`` ``shape`` of the REGISTERED array, or ``None`` when it is unknown. Stored as
       ``_deisa_registered_shape`` because the PCA carrier's own shape is a one-element placeholder, so the estimator
       needs the REGISTERED shape to know the real feature dimension ``d``; it is None only when no registered metadata
