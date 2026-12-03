@@ -32,7 +32,7 @@ Types of changes:
 
 ### Changed
 
-- deps: `mergeable-pca>=0.1.1` (was `>=0.1.0`). 0.1.1 fixes `MergeablePCA._as_2d`, which used
+- deps: add `mergeable-pca>=0.1.1`. 0.1.1 fixes `MergeablePCA._as_2d`, which used
   `da.moveaxis(X, range(ndim), perm)` for the Dask-side flatten; `moveaxis` applies the INVERSE permutation, so for
   non-involutive axis orders 0.1.0 silently scrambled samples and features (exact only on involutions) instead of
   raising. It is now `da.transpose(X, axes=perm)` and bit-exact for every axis order.
