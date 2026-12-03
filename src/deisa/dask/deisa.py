@@ -725,7 +725,7 @@ class Deisa(IDeisa):
     def _pca_carrier_array(self, array_name: str) -> da.Array:
         """A one-element zero array used ONLY as the ``DeisaArray`` carrier for a PCA-only dispatch view.
 
-        The PCA path delivers a merged :class:`~deisa.dask.mergeable_pca.PCASummary`, not array data, yet
+        The PCA path delivers a merged :class:`~deisa.analysis.PCASummary`, not array data, yet
         :func:`~deisa.dask.utils.make_precomputed_view` instantiates its view from a real ``da.Array`` (whose ``dask``
         graph, ``chunks``, ``dtype`` and ``shape`` the ``DeisaArray`` constructor reads). This is that array.
 
