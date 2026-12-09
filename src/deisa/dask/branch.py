@@ -760,12 +760,6 @@ def _build_pca_branch(pca_request: Dict[str, Any]) -> BranchSpec:
     ``branch.branch_func(chunk)``) unchanged. There is no chain to fold: the bridge's whole job is to decompose its own
     chunk, so there is nothing upstream of ``local_pca``.
 
-    The partial DEFERS ``chunk``: the estimator configuration is bound as keywords and the bridge supplies the chunk
-    positionally when it calls ``branch_func(chunk)``. Calling the target directly here would bind ``local_rank``
-    (usually ``None``) into the ``chunk`` slot and raise at registration time. A ``functools.partial`` over a
-    module-level target (never a closure) is also what keeps the branch pickle-safe: the HandshakeActor deserializes
-    branches in another process, and a closure raises ``AttributeError: Can't get local object`` there.
-
     The payload is the MERGEABLE summary, never the truncated public representation. That is the whole point: a summary
     truncated at the bridge to ``n_components`` cannot be merged, because the discarded directions are gone before the
     cross-bridge correction term ever runs. So ``n_components`` and ``whiten`` are recorded here as ROOT-ONLY
