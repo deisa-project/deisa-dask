@@ -28,6 +28,7 @@
 # =============================================================================
 import asyncio
 import logging
+import socket
 import sys
 import time
 import uuid
@@ -124,7 +125,7 @@ class Bridge(IBridge):
             )
             assert self.client, "client cannot be None for Bridge id 0."
             # get all workers from scheduler
-            self.workers = self.client.scheduler_info(n_workers=-1)["workers"]
+            self.workers = self._get_workers()
 
         # retrieve workers from rank 0 and bcast
         logger.debug(f"[{self.id}] Bridge __init__(): pre-bcast")
@@ -472,7 +473,7 @@ class Bridge(IBridge):
             if sub_comm.Get_rank() == 0:
                 assert self.client is not None, "client cannot be None for Bridge comm id 0."
                 # rank 0 retrieve workers and bcast to other bridges
-                workers = self.client.scheduler_info(n_workers=-1)["workers"]
+                workers = self._get_workers()
 
             # bcast
             logger.debug(f"[{self.id}] send() pre-bcast workers={workers}")
@@ -983,6 +984,17 @@ class Bridge(IBridge):
 
         return names, who_has, nbytes
 
+    def _get_workers(self):
+        """Retrieve worker metadata, including actual worker hostnames."""
+        assert self.client is not None
+
+        workers = self.client.scheduler_info(n_workers=-1)["workers"]
+        hostnames = self.client.run(socket.gethostname)
+
+        for address, metadata in workers.items():
+            metadata["hostname"] = hostnames[address]
+
+        return workers
 
 def _release_local_keys(local_worker_map: Mapping[str, Any], written: List[tuple], bridge_id: Any = None) -> None:
     """Drop ``written`` ``(addr, key)`` entries from their in-process worker stores.

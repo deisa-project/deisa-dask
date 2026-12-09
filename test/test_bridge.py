@@ -71,6 +71,7 @@ class TestBridge:
         assert bridge.arrays_metadata == arrays_metadata
         assert bridge.workers is not None
         assert sorted(list(bridge.workers.keys())) == sorted([w.worker_address for w in cluster.workers.values()])
+        assert "hostname" in bridge.workers[list(bridge.workers.keys())[0]]
         assert isinstance(bridge.comm, FakeComm)
         assert not bridge._has_close_been_called
 
@@ -119,6 +120,7 @@ class TestBridge:
 
         assert bridge.workers is not None
         assert sorted(list(bridge.workers.keys())) == sorted([w.worker_address for w in cluster.workers.values()])
+        assert "hostname" in bridge.workers[list(bridge.workers.keys())[0]]
 
     @pytest.mark.flaky(retries=3, delay=1)
     def test_send_filter_workers_empty(self, env_setup):
