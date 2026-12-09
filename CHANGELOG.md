@@ -19,7 +19,7 @@ Types of changes:
 ### Added
 
 - `deisa.dask.bridge`: added `Bridge._get_workers()` to retrieve workers from the scheduler and add 'hostname' to enable
-  hostname filtering.
+  hostname filtering. Strategy is now: local workers first, if no workers are available, select all workers.
 - `deisa.dask.bridge.send`: zero-copy scatter path when the receiving worker is process-local.
 
 ### Fixed

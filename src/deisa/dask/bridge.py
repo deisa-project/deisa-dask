@@ -111,6 +111,7 @@ class Bridge(IBridge):
         self.client: Optional[Client] = None
         self._array_comms: Dict[str, Any] = {}  # array_name -> sub-comm (from comm.Split)
         self._handshake_metadata = None
+        self.hostname = socket.gethostname()
 
         # array_name -> branches for local execution (None = "not fetched yet")
         self._task_branches: Dict[str, Optional[List[BranchSpec]]] = {}
@@ -492,7 +493,15 @@ class Bridge(IBridge):
                 if not isinstance(w, str):
                     raise TypeError(f"worker_filter must return a list of strings, got {type(w)}")
         else:
-            workers = list(workers.keys())
+            # select local workers first: if no workers are available, select all workers.
+            local_workers = {}
+
+            if self.hostname:
+                local_workers = {
+                    address: metadata for address, metadata in workers.items() if metadata["hostname"] == self.hostname
+                }
+
+            workers = local_workers if len(local_workers) > 0 else list(workers.keys())
 
         workers = sorted(workers)
         # per bridge id and iteration round-robin over the workers
@@ -995,6 +1004,7 @@ class Bridge(IBridge):
             metadata["hostname"] = hostnames[address]
 
         return workers
+
 
 def _release_local_keys(local_worker_map: Mapping[str, Any], written: List[tuple], bridge_id: Any = None) -> None:
     """Drop ``written`` ``(addr, key)`` entries from their in-process worker stores.
