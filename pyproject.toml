@@ -16,6 +16,7 @@ keywords = ["deisa", "in-situ"]
 dependencies = [
     "deisa-core>=0.5.0",
     "dask>=2024.9.0",
+    "mergeable-pca>=0.1.1",
     "distributed",
     "toolz",
     "numpy",

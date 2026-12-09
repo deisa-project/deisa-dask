@@ -51,11 +51,11 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
+from deisa.analysis import PCASummary, local_pca_from_chunk
 
 import dask.array as da
 from dask import delayed
 from dask.array.reductions import mean_agg, moment_agg
-from deisa.dask.mergeable_pca import PCASummary, _build_pca_branch_func
 from deisa.dask.precompute_analyzer import (
     PrecomputeRuntimeError,
     UnsupportedReductionError,
@@ -88,9 +88,9 @@ _BRANCH_KIND_SCALAR = "scalar"
 _BRANCH_KIND_MEAN = "mean"
 _BRANCH_KIND_MOMENT = "moment"
 # "pca" is not a reduction but a per-bridge DECOMPOSITION: the bridge runs a local PCA on its own chunk and ships
-# the MERGEABLE SUMMARY (:class:`deisa.dask.mergeable_pca.PCASummary`), never the truncated public representation.
+# the MERGEABLE SUMMARY (:class:`deisa.analysis.PCASummary`), never the truncated public representation.
 # Truncating at the bridge would silently destroy the mergeability that is the whole point of the branch, so the
-# Deisa side merges summaries with the tree of :func:`deisa.dask.mergeable_pca.merge_pca` and only the ROOT applies
+# Deisa side merges summaries with the tree of :func:`deisa.analysis.merge_pca` and only the ROOT applies
 # ``n_components``/``whiten``.
 _BRANCH_KIND_PCA = "pca"
 
@@ -367,9 +367,9 @@ def _combine_pca_summaries(
     """Reduce the per-bridge PCA summaries into ONE delivered in-situ PCA, without a worker ever seeing a sample.
 
     This is the Deisa-side half of the in-situ placement. Each entry of ``partial_futures`` is a scattered
-    :class:`~deisa.dask.mergeable_pca.PCASummary` produced by a bridge running
-    :func:`~deisa.dask.mergeable_pca.local_pca_from_chunk` over its OWN chunk; the returned object merges them with the
-    balanced pairwise tree of :func:`~deisa.dask.mergeable_pca.merge_pca` (the reduction shape of Qin & Yan,
+    :class:`~deisa.analysis.PCASummary` produced by a bridge running
+    :func:`~deisa.analysis.local_pca_from_chunk` over its OWN chunk; the returned object merges them with the
+    balanced pairwise tree of :func:`~deisa.analysis.merge_pca` (the reduction shape of Qin & Yan,
     arXiv:1601.07010, Algorithm 1, and Kjolstad/Demmel et al., arXiv:1710.02812, merge-and-truncate).
 
     Three properties this is built to have, each of which the acceptance tests assert:
@@ -391,7 +391,7 @@ def _combine_pca_summaries(
     - ``:param config:`` The recorded root-only estimator configuration (``n_components`` / ``whiten`` / ...), used to
       build the same estimator the user wrote. ``None`` or empty means the defaults.
     """
-    from deisa.dask.mergeable_pca import merge_pca
+    from deisa.analysis import merge_pca
 
     # Sort by chunk_position for determinism: merge_pca is associative, so the ORDER cannot change the result, but a
     # stable order makes the graph reproducible and the tests comparable run to run.
@@ -754,7 +754,8 @@ def _analyze_branch(callback: Callable, registered_arrays: Dict[str, Any]) -> Li
 def _build_pca_branch(pca_request: Dict[str, Any]) -> BranchSpec:
     """Build the ``pca`` :class:`BranchSpec` for one recorded ``MergeablePCA(...).fit(<registered array>)``.
 
-    The branch is deliberately a LENGTH-1 branch over the module-level :func:`_pca_branch_func` partial, so it reuses
+    The branch is deliberately a LENGTH-1 branch over a :func:`functools.partial` of the module-level
+    :func:`~deisa.analysis.local_pca_from_chunk`, so it reuses
     the existing bridge call site (:meth:`Bridge._execute_operations_on_chunk`, which is just
     ``branch.branch_func(chunk)``) unchanged. There is no chain to fold: the bridge's whole job is to decompose its own
     chunk, so there is nothing upstream of ``local_pca``.
@@ -772,11 +773,13 @@ def _build_pca_branch(pca_request: Dict[str, Any]) -> BranchSpec:
     """
     config: Dict[str, Any] = dict(pca_request["request"].config)
     array_name = str(pca_request["array_name"])
-    branch_func = _build_pca_branch_func(
-        config.get("local_rank"),
-        config.get("axis_names"),
-        config.get("feature_axes"),
-        config.get("sample_axes"),
+    axis_names = config.get("axis_names")
+    branch_func = functools.partial(
+        local_pca_from_chunk,
+        rank=config.get("local_rank"),
+        axis_names=None if axis_names is None else tuple(axis_names),
+        feature_axes=config.get("feature_axes"),
+        sample_axes=config.get("sample_axes"),
     )
     # ``deliver_direct=True`` and ``reduction_axes=()``: the PCA branch reads the registered chunk ITSELF and consumes
     # the WHOLE feature dimension, so it passes the same "the callback's own op can consume this delivery" gate every

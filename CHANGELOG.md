@@ -38,6 +38,10 @@ Types of changes:
 
 ### Changed
 
+- deps: add `mergeable-pca>=0.1.1`. 0.1.1 fixes `MergeablePCA._as_2d`, which used
+  `da.moveaxis(X, range(ndim), perm)` for the Dask-side flatten; `moveaxis` applies the INVERSE permutation, so for
+  non-involutive axis orders 0.1.0 silently scrambled samples and features (exact only on involutions) instead of
+  raising. It is now `da.transpose(X, axes=perm)` and bit-exact for every axis order.
 - getting-started: add feedback (`bridge.get()` and `deisa.set()`)
 - `deisa.dask.bridge.send`: refactor into a _select_workers / _ship_chunk / _publish_metadata pipeline, 
   unifying the single-bridge and gathered publish paths into one implementation (no more _direct_send duplicate)
