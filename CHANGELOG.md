@@ -20,6 +20,40 @@ Types of changes:
 
 - `deisa.dask.bridge`: added `Bridge._get_workers()` to retrieve workers from the scheduler and add 'hostname' to enable
   hostname filtering. Strategy is now: local workers first, if no workers are available, select all workers.
+
+- Metric export to Grafana, client-side only: `Deisa(export=...)` taking `None` (default, fully inert) or an
+  `Exporter` instance configured through its own constructor — `Deisa(export=Prometheus(port=9100))`,
+  `Deisa(export=Influx(path="/scratch/run17/deisa.inp", flush_every=64))`; there is no string backend name and
+  there are no `export_*` tuning kwargs on `Deisa`, so a non-`Exporter` value is a `TypeError` — plus the
+  `deisa.export(key, value, *, timestep=...)` callback API for user-defined metrics (auto-tagged with the running
+  `callback` and the triggering `array`). New `deisa.dask.export` package: the `Exporter` ABC (fail-fast `start()`,
+  log-and-degrade `stop()`/`export()`), the thread-safe `SampleStore` keyed by `(key, timestep)` (last-write-wins
+  duplicates, debug log), `Prometheus` (stdlib HTTP `/metrics` endpoint backed by the optional
+  `prometheus_client`, gauges labeled `callback`/`array`) and `Influx` (InfluxDB line protocol appended to
+  a file, batched by `flush_every`, `timestep` as a tag, no extra dependency). Built-in client-side metrics,
+  recorded where the Deisa client already observes a cycle: `deisa_timestep{array}`,
+  `deisa_timestep_lag_seconds`, `deisa_chunks_received_total{array}`, `deisa_chunks_received_bytes_total{array}`,
+  `deisa_callback_duration_seconds{callback}` and `deisa_callback_exceptions_total{callback}`, the latter also
+  emitted with its cumulative value (0 until the first failure) for every finished callback so a clean run shows
+  0 instead of "No data" in Grafana. Dask's own
+  scheduler/worker `dask_*` metrics are documented, not re-exposed. New optional extra `deisa-dask[metrics]`
+  (`prometheus_client`).
+- Metric export example and dashboard: new `example/grafana/` (simulation, exporting analysis, launcher,
+  Prometheus scrape config, Docker Compose stack, provisioned Grafana datasource/dashboard, post-run Influx
+  ingest script) and a bundled Grafana dashboard JSON (timestep gauges, lag, callback duration/exceptions,
+  chunks/bytes, user-metric panels, Dask scheduler/worker panels reused from dashboard #11522). The pressure
+  panel plots `pressure_sum` and `pressure_max` on two axes — `pressure_max` on the right one — because a
+  single-cell maximum is orders of magnitude smaller than the sum over the rank grid and would otherwise be
+  flattened onto the baseline. New
+  "Metrics & Grafana" docs page covering the three run environments (local stack, user cluster, restricted
+  supercomputer with the Influx file backend), the `deisa.export` contract (explicit required timestep,
+  validation, error policy) and the `deisa-dask[metrics]` extra.
+- Metric export example: `example/grafana/` runs unchanged under Docker and Podman — the Prometheus/Grafana
+  compose services use host networking, so nothing is addressed by container name and Podman needs no
+  `aardvark-dns` (the previous bridge setup failed with `lookup prometheus on 10.89.0.1:53: server misbehaving`);
+  scrape targets and the Grafana datasource are plain `localhost`. `launch.sh` pins the worker's dashboard port
+  (also its `/metrics` port) to `:8788` with `--dashboard-address` — distributed >= 2024 defaults it to `:0`, an
+  OS-assigned port, so the `dask-workers` scrape job never landed and the Dask worker panels read "No data".
 - `deisa.dask.bridge.send`: zero-copy scatter path when the receiving worker is process-local.
 
 ### Fixed
@@ -28,6 +62,41 @@ Types of changes:
   while its peers are still referenced used to block forever on the world barrier / sub-comm `Free()` (a hang, not an
   error); the finalizer now releases only local resources (the Dask client), and the coordinated close stays on the
   explicit `close()` call.
+
+- precompute: a precomputed `mean`/`var`/`std` on a non-`(2, 1)` rank grid is delivered as a 0-dim scalar again.
+  `_make_topic_handler` combined the per-bridge partials with the stub-side `chunk_axis` (which folds only one tier
+  axis for a window read -- partials of shape `(1, chunk_width)`) instead of the branch's runtime reduction axes
+  `()`, so the callback received an axis partial and `float(latest.mean().compute())` raised `TypeError: only
+  0-dimensional arrays can be converted to Python scalars` on every timestep. The combine is now told the delivered
+  array's reduction geometry and finalizes a full reduction to a true 0-dim scalar; `example/grafana`'s
+  `pressure_callback` is unaffected in value, only in shape.
+- export: `Influx` is thread-safe. `Deisa` writes samples from its callback threads and from the event
+  loop, and `_export`/`_flush` mutated the buffer, the file handle and `lines_written` unlocked, so a batch could
+  be written twice and a concurrently appended line cleared unwritten (2 threads x 6000 samples produced 6016 ILP
+  lines; the shipped example's evidence file already contained three duplicated points). All of it now happens
+  under one lock, and `Exporter.export` documents that it may be called concurrently.
+- export: a Prometheus scrape no longer costs O(run length). `render()` re-rendered every `(key, timestep)` sample
+  ever stored (86-134 ms per scrape at 20 000 samples) although only the newest value per series is observable; it
+  now renders a latest-per-series view maintained on write (one gauge update per series), the pull backend no
+  longer accumulates the change-ordered pending list, and `SampleStore` retains the newest 1024 timesteps by
+  default instead of growing without bound.
+- export: `deisa_timestep_lag_seconds` is recorded when events pipeline. Arrivals were keyed by array, so an event
+  arriving while the previous callback still ran overwrote it and both lag samples were dropped (17 samples where
+  24 were expected in the example run); arrivals are now keyed by `(array, timestep)` in a bounded map and consumed
+  by the callback of that timestep.
+- export: a duplicate `(key, timestep)` reaches the sink as one point, not two. `SampleStore.write` kept the new
+  wall-clock timestamp when a slot was rewritten, so InfluxDB stored two conflicting values for one
+  `(measurement, timestep)`; the rewritten record now keeps the original record timestamp, so the sink overwrites
+  the point (last-write-wins, as documented).
+- export: export options live on the backend constructors, so a misspelled one is a `TypeError` at the
+  `Prometheus(...)` / `Influx(...)` call rather than a silently inert client, and `Deisa` rejects any
+  non-`Exporter` `export=` value (e.g. the earlier `Deisa(export="prometheus", export_port=9100)` form) with a
+  corrective example. `deisa.export` also rejects complex and string values instead of truncating/parsing them,
+  and the callback path no longer touches the export context or the clock when export is disabled.
+- export: `Prometheus` no longer hangs the exiting process. Its `_stop` waited for the `serve_forever`
+  loop to acknowledge `shutdown()`, which never happens when the exporter is stopped from `Deisa.__del__` during
+  interpreter finalization (a script that just exits after `execute_callbacks()`); the socket is now closed without
+  waiting when the loop cannot answer, and the normal stop path still asks the live loop to stop.
 - Bridge: internal clients no longer become the process-wide Dask default (`set_as_default=False`); `_get_actor`
   scopes its client with `as_current()` because `Lock` resolves from the current client.
 - Bridge: an idle client that lost its scheduler now closes itself instead of holding the global scheduler
@@ -52,6 +121,16 @@ Types of changes:
   gone). Deleted: `_scatter_blocking`, `_scatter_to_workers_async`, `_build_futures_payload`, and the legacy
   iterator/set/tuple `hash=` input normalization. The `_await_scatter` helper replaces the four duplicated
   client/no-client dispatch sites.
+- Metric export example: `example/grafana/` now runs a 60-timestep envelope by default and ends by analysis
+  decision — `temperature_callback` sends `stop` back to the simulation once the 3-frame temperature window mean
+  stops moving, so the simulation breaks out of its loop and the launcher shuts down gracefully (the
+  `DEISA_EXAMPLE_TIMESTEPS` loop bound stays as the safety net). The stop detector is self-scaling
+  (`StabilityMonitor`): it fires when the window mean's per-step relative change drops below `--stop-fraction`
+  (default `0.1`) of the largest change seen so far, for `--stop-patience` consecutive full-window steps, so it
+  fires at the turnaround of any envelope length without recalibration. The previous fixed `STOP_DELTA` threshold
+  had to be recalibrated per envelope: the 2e-3 value calibrated for 60 steps fired at t=4 on a 1000-step run,
+  where every early step is already below it. The detector is now importable and unit-tested without Deisa
+  (`test/test_grafana_stability.py`).
 
 ## [0.7.1]
 

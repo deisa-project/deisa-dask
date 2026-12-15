@@ -29,10 +29,13 @@
 import abc
 import asyncio
 import gc
+import inspect
 import json
 import logging
 import os.path
+import threading
 import time
+import urllib.request
 from collections import deque
 from typing import Any, Dict, List
 
@@ -56,6 +59,7 @@ from utils import (
 
 from deisa.dask import Bridge, Deisa
 from deisa.dask.deisa import DEFAULT_SLIDING_WINDOW_SIZE
+from deisa.dask.export import Influx, Prometheus
 from deisa.dask.precompute_analyzer import RawFieldReadError, UnsupportedReductionError
 from deisa.dask.utils import build_deisa_array
 
@@ -182,6 +186,27 @@ class TestDeisaRegistration:
         assert d._branch_groups["a"]
         d._flush_branches_to_handshake()
         assert d.handshake.branches["a"]
+
+    def test_branches_attributed_to_registered_array_not_first_declared(self):
+        """A callback registered on the SECOND declared array gets branches for THAT array.
+
+        Regression: ``_register_callback_impl`` analysed against the client's whole ``arrays_metadata``, so a
+        ``pressure``-only callback's reductions were attributed to ``temperature`` (whichever array came first in
+        the metadata dict) and ``pressure`` -- the array it was actually registered on -- got no branches at all.
+        """
+        d = _make_deisa_stub()
+        d.arrays_metadata = {
+            "temperature": {"global_shape": (8, 8), "chunk_shape": (4, 4)},
+            "pressure": {"global_shape": (8, 8), "chunk_shape": (4, 4)},
+        }
+        cb = _make_callback("pressure_only", "s = arr.sum()\nreturn s.compute()")
+        cid = d._register_callback_impl(
+            cb, [Window("pressure", size=1)], exception_handler=None, when="AND", precompute=True
+        )
+        # The branch must be filed under the registered array, never under the first-declared one.
+        assert set(d._branch_groups) == {"pressure"}, d._branch_groups
+        assert all(b.input_name == "pressure" for b in d._branch_groups["pressure"])
+        assert set(d._callback_reductions[cid]) == {"pressure"}
 
     def test_registration_failure_leaves_no_trace(self):
         """A registration whose analysis raises leaks nothing.
@@ -1226,3 +1251,89 @@ class TestUsingDaskCluster:
             assert x_t == y_t, f"callback received inconsistent iterations: x at {x_t}, y at {y_t}"
 
         async_close_bridges(sim.bridges, 1)
+
+
+# ---------------------------------------------------------------------------
+# Deisa(export=...) integration: real construction against a live cluster
+# ---------------------------------------------------------------------------
+@pytest.mark.timeout(120)
+@pytest.mark.xdist_group(name="serial")
+class TestDeisaExportCtor:
+    @pytest.fixture(scope="class")
+    def env_setup_tcp_cluster(self):
+        cluster = LocalCluster(
+            n_workers=1,
+            threads_per_worker=1,
+            processes=True,
+            dashboard_address=":0",
+            worker_dashboard_address=":0",
+            host="127.0.0.1",
+            scheduler_port=0,
+        )
+        client = Client(cluster)
+        client.wait_for_workers(1, timeout=20)
+        yield cluster
+        cluster.close()
+
+    def test_ctor_export_inert_by_default(self, env_setup_tcp_cluster):
+        """The default client is inert: no exporter, no store, no export thread, and export() is a no-op."""
+        os.environ["DEISA_DASK_SCHEDULER_ADDRESS"] = env_setup_tcp_cluster.scheduler_address
+        deisa = Deisa(wait_for_go=False)
+        assert deisa._exporter is None
+        assert deisa._store is None
+        # No export backend thread was started (the Dask client's own machinery is not ours to count).
+        assert [t.name for t in threading.enumerate() if t.name.startswith("deisa-export")] == []
+        # Inert means inert: even invalid arguments do not raise (nothing is validated, nothing is recorded).
+        deisa.export("not a valid key", object(), timestep=1)
+        assert deisa._store is None
+
+    def test_ctor_export_influx_appends_ilp(self, env_setup_tcp_cluster, tmp_path):
+        """``export=Influx(...)`` is wired end-to-end: the constructor starts the file backend and samples land."""
+        os.environ["DEISA_DASK_SCHEDULER_ADDRESS"] = env_setup_tcp_cluster.scheduler_address
+        path = tmp_path / "deisa-metrics.inp"
+        deisa = Deisa(wait_for_go=False, export=Influx(path=str(path), flush_every=1))
+        try:
+            assert isinstance(deisa._exporter, Influx)
+            deisa.export("ctor_metric", 1.5, timestep=2)
+            deisa._on_timestep_received(
+                "temperature", 2, [{"chunk_position": (0, 0), "shape": (4, 4), "dtype": "float64"}]
+            )
+        finally:
+            deisa._stop_exporter()
+        lines = path.read_text().splitlines()
+        assert any(line.startswith("ctor_metric,timestep=2 value=1.5 ") for line in lines), lines
+        assert any(line.startswith("deisa_timestep,timestep=2,array=temperature value=2.0 ") for line in lines), lines
+
+    def test_ctor_export_prometheus_serves_metrics(self, env_setup_tcp_cluster):
+        """``export=Prometheus(...)`` binds a port at construction and serves the recorded gauges."""
+        pytest.importorskip("prometheus_client")
+        os.environ["DEISA_DASK_SCHEDULER_ADDRESS"] = env_setup_tcp_cluster.scheduler_address
+        deisa = Deisa(wait_for_go=False, export=Prometheus(host="127.0.0.1"))
+        try:
+            assert isinstance(deisa._exporter, Prometheus)
+            deisa.export("ctor_metric", 2.5, timestep=1)
+            url = f"http://127.0.0.1:{deisa._exporter.port}/metrics"
+            with urllib.request.urlopen(url, timeout=10) as response:
+                body = response.read().decode()
+        finally:
+            deisa._stop_exporter()
+        assert 'ctor_metric{array="",callback=""} 2.5' in body, body
+
+    def test_ctor_export_string_backend_fails_fast(self):
+        """A string is not a backend: the ``TypeError`` shows the constructor form (no cluster needed)."""
+        with pytest.raises(TypeError, match=r"Deisa\(export=Prometheus\(\)\)"):
+            Deisa(export="prometheus")  # type: ignore[arg-type]
+
+    def test_ctor_export_rejects_a_non_exporter_object(self):
+        with pytest.raises(TypeError, match="Exporter instance"):
+            Deisa(export=object())  # type: ignore[arg-type]
+
+    def test_export_parameters_are_explicit_keyword_only(self):
+        """``export`` is the only export parameter: keyword-only, default ``None``, no ``export_*`` knobs."""
+        parameters = inspect.signature(Deisa.__init__).parameters
+        assert "export" in parameters
+        assert parameters["export"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameters["export"].default is None
+        # Every backend option lives on the exporter constructor, so no ``export_host``/``export_port``/
+        # ``export_path``/``export_flush_every`` parameter may come back on ``Deisa``.
+        assert [name for name in parameters if name.startswith("export")] == ["export"]

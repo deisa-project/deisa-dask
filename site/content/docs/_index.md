@@ -51,6 +51,8 @@ Dive right into the following section to get started:
 
 {{< cards >}}
   {{< card link="getting-started" title="Getting Started" icon="document-text" subtitle="Learn how to use deisa-dask on a simple code example." >}}
+  {{< card link="metrics" title="Metrics & Grafana" icon="chart-bar" subtitle="Export callback results and built-in metrics to Prometheus or InfluxDB and watch them in Grafana." >}}
+  {{< card link="memory-and-data-lifecycle" title="Memory and Data Lifecycle" icon="chip" subtitle="How long delivered data stays in memory, who holds it, and when it is released." >}}
 {{< /cards >}}
 
 [PDI]: https://pdi.dev

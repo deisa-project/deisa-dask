@@ -536,7 +536,13 @@ def _combine_array_from_partials(
     global_shape: Optional[Tuple[int, ...]] = None,
     grid_extent: Optional[Tuple[int, ...]] = None,
 ) -> Any:
-    """Build a single-block dask array that combines per-bridge partials."""
+    """Build a single-block dask array that combines per-bridge partials.
+
+    - ``:param reduction_axes_hint:`` reduction geometry of the DELIVERED array, i.e. the branch's runtime
+      ``reduction_axes`` -- NOT the stub-side ``chunk_axis``. ``()`` (and the legacy ``None``) mean "fold every data
+      axis" and always yield a 0-dim result, whatever shape the per-bridge partials carry.
+    - ``:param global_shape:`` optional full array shape, used to size the kept (non-reduced) axes.
+    """
     if not partials:
         raise ValueError("_combine_array_from_partials: no partials provided")
     nested, grid_shape = _nest_partial_dicts_by_grid(partials, grid_extent=grid_extent)
@@ -550,9 +556,12 @@ def _combine_array_from_partials(
             f"array has {array_ndim} data axes; cannot map grid axes to data axes. Refusing to combine."
         )
 
-    # Red axes = the data axes being reduced. ``reduction_axes_hint is None`` is the legacy no-axis form of a
-    # full reduction (reduce all data axes).
-    if reduction_axes_hint is None:
+    # Red axes = the data axes being reduced. TWO spellings mean "fold every data axis": ``None`` (the legacy
+    # no-axis form) and ``()``, the codebase's canonical full-reduction encoding (``BranchSpec.reduction_axes`` and
+    # the per-callback descriptors both use ``()``). For a reduction branch an empty tuple never means "reduce
+    # nothing", so treating it as the full fold is unambiguous.
+    full_reduction = not reduction_axes_hint
+    if full_reduction:
         red_axes = tuple(range(array_ndim))
     else:
         red_axes = tuple(int(a) for a in reduction_axes_hint)
@@ -566,12 +575,14 @@ def _combine_array_from_partials(
     # Compute the combined output shape.
     if global_shape is not None:
         out_shape = tuple(int(global_shape[ax]) for ax in kept_axes)
+    elif full_reduction:
+        # A full reduction keeps no data axis, so the result is 0-dim whatever shape the per-bridge partials carry
+        # (chunk-tier partials keep size-1 keepdims axes, and a window-read partial keeps the chunk's non-reduced
+        # axis). Declaring the partial's shape here would hand the callback a non-0-dim array it cannot float().
+        out_shape = ()
     else:
         # Legacy fallback (no metadata): derive from the per-bridge partial.
-        if reduction_axes_hint is None:
-            out_shape = tuple(partials[0]["shape"])
-        else:
-            out_shape = tuple(partials[0]["shape"][ax] for ax in kept_axes)
+        out_shape = tuple(partials[0]["shape"][ax] for ax in kept_axes)
 
     flat_entries = [(tuple(p["chunk_position"]), p["future"]) for p in partials]
     return da.from_delayed(

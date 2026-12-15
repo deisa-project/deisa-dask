@@ -489,6 +489,79 @@ class TestMultiReductionBranches:
                     f"{op}(axis={ax}): got {got.tolist()}, expected {expected.tolist()}"
                 )
 
+    @pytest.mark.parametrize("op", ["mean", "var", "std"])
+    @pytest.mark.parametrize("param", ["window", "pressures"])
+    def test_window_read_full_reduction_combines_to_zero_dim(self, op, param):
+        """``latest = <param>[-1]; float(latest.<op>().compute())`` must be a 0-dim scalar.
+
+        The analyzer classifies the SAME reduction differently depending on how the callback names its window
+        parameter: ``window`` records ``window_read=False`` and a full-reduction chunk axis ``(0, 1)``, while any
+        other name (``pressures`` -- the grafana example's spelling) records ``window_read=True`` and a chunk axis
+        that folds only ONE tier axis, so its per-chunk partial is an ``(n, chunk_width)`` blob instead of a scalar.
+        Both carry ``reduction_axes == ()``: the callback's reduction runs over the whole DELIVERED array. The
+        combine must therefore fold the branch's runtime reduction axes, never the stub chunk axis -- folding the
+        chunk axis delivered an axis partial and ``float()`` raised "only 0-dimensional arrays can be converted to
+        Python scalars" (regression for t_b103802c, the grafana example's precompute path).
+        """
+        from utils import _analyze
+
+        from deisa.dask.branch import _combine_array_from_partials
+
+        real = np.arange(1, 17, dtype=np.float64).reshape(4, 4)
+        chunks = [real[i : i + 2, j : j + 2] for i in range(0, 4, 2) for j in range(0, 4, 2)]
+        body = f"latest = {param}[-1]\nresults = [float(latest.{op}().compute())]"
+        meta = {"f": {"global_shape": (4, 4), "chunk_shape": (2, 2)}}
+        branches = {b.output_key: b for b in _analyze(body, params=param, name=f"{param}_{op}_cb", meta=meta)}
+        branch = branches[f"f-{op}"]
+        # The delivered reduction always covers every data axis; only the stub-side chunk geometry varies.
+        assert branch.reduction_axes == ()
+        if param == "window":
+            assert branch.window_read is False
+            assert branch.chunk_axis == (0, 1)
+        else:
+            assert branch.window_read is True
+            assert branch.chunk_axis == (0,)
+
+        partials = []
+        for n, c in enumerate(chunks):
+            p = branch.branch_func(c)
+            rep = np.asarray(p["total"]) if isinstance(p, dict) else np.asarray(p)
+            partials.append(
+                {
+                    "future": p,
+                    "chunk_position": tuple(np.unravel_index(n, (2, 2))),
+                    "shape": tuple(rep.shape),
+                    "dtype": str(rep.dtype),
+                }
+            )
+
+        def combine(hint):
+            return _combine_array_from_partials(
+                partials,
+                kind=branch.output_kind,
+                finalize=branch.finalize,
+                reduction_axes_hint=hint,
+                array_ndim=2,
+                op_name=branch.op_name,
+                global_shape=real.shape,
+                grid_extent=(2, 2),
+            )
+
+        combined = combine(branch.reduction_axes)
+        assert combined.shape == ()
+        got = combined.compute(scheduler="sync")
+        assert np.asarray(got).shape == ()
+        expected = {"mean": real.mean, "var": real.var, "std": real.std}[op]()
+        assert float(got) == pytest.approx(expected, rel=1e-12)
+
+        if branch.window_read:
+            # Negative control: the stub chunk axis is the WRONG geometry -- it keeps the un-reduced data axis and
+            # hands the callback a vector, which is exactly the reported ``float()`` TypeError.
+            stale = combine(branch.chunk_axis)
+            assert stale.shape == (real.shape[1],)
+            with pytest.raises(TypeError):
+                float(stale.compute(scheduler="sync"))
+
 
 def _make_spec(output_key, op_name="sum", output_kind="scalar", reduction_axes=(), **kw):
     """Minimal BranchSpec for merge_branches unit tests (no cluster needed)."""

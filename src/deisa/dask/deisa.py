@@ -56,6 +56,20 @@ from deisa.dask.constants import (
     KEY_PREFIX,
     WAIT_FOR_EXECUTE_CB_EVENT,
 )
+from deisa.dask.export import Exporter, SampleStore
+from deisa.dask.export.metrics import (
+    EXPORT_CONTEXT,
+    MAX_TRACKED_TIMESTEP_ARRIVALS,
+    METRIC_BYTES_RECEIVED,
+    METRIC_CALLBACK_DURATION,
+    METRIC_CALLBACK_EXCEPTIONS,
+    METRIC_CHUNKS_RECEIVED,
+    METRIC_TIMESTEP,
+    METRIC_TIMESTEP_LAG,
+    coerce_timestep,
+    coerce_value,
+    validate_key,
+)
 from deisa.dask.handshake import Handshake
 from deisa.dask.precompute_analyzer import (
     NoPrecomputableReductionError,
@@ -70,7 +84,13 @@ logger = logging.getLogger(__name__)
 class Deisa(IDeisa):
     Callback_id = str
 
-    def __init__(self, feedback_queue_size: int = 1024, *args, **kwargs) -> None:
+    def __init__(
+        self,
+        feedback_queue_size: int = 1024,
+        *args,
+        export: Optional[Exporter] = None,
+        **kwargs,
+    ) -> None:
         """
         Initializes a class instance, configuring the client and setting up the necessary infrastructure for
         interactions. This includes setting up the necessary feedback queue length, performing handshake operations
@@ -79,10 +99,29 @@ class Deisa(IDeisa):
         - ``:param feedback_queue_size:`` The maximum size of the feedback queue. Defaults to 1024. - ``:type
         feedback_queue_size:`` int - ``:param args:`` Additional positional arguments passed to the initializer. -
         ``:type args:`` tuple - ``:param kwargs:`` Additional keyword arguments passed to the initializer. - ``:type
-        kwargs:`` dict
+        kwargs:`` dict - ``:param export:`` Metric export backend, fully inert when ``None`` (the default: no
+        threads, no store, no per-sample overhead). Either ``None`` or an
+        :class:`~deisa.dask.export.base.Exporter` instance configured through its own constructor, e.g.
+        ``Deisa(export=Prometheus(port=9100))`` or ``Deisa(export=Influx(path="/scratch/run17/deisa.inp"))``;
+        both are importable from :mod:`deisa.dask.export`. Any other value (a string, an int, a dict...) raises
+        ``TypeError``: export options are exporter parameters, not ``Deisa`` ones.
         """
         # dask.config.set({ "distributed.deploy.lost-worker-timeout": 60, "distributed.workers.memory.spill":0.97,
         # "distributed.workers.memory.target":0.95, "distributed.workers.memory.terminate":0.99 })
+
+        # Export configuration is client-side only: never forwarded to ``get_client`` or the handshake actor.
+        # Starting the exporter is the fail-fast configuration point (a bad port, an unwritable path or a missing
+        # optional dependency raises out of the constructor).
+        if export is None:
+            self._set_exporter(None)
+        elif isinstance(export, Exporter):
+            self._set_exporter(export)
+        else:
+            raise TypeError(
+                f"export= must be None or an Exporter instance, got {type(export).__name__} ({export!r}). Build "
+                f"the backend with its own options instead, e.g. Deisa(export=Prometheus()) or "
+                f"Deisa(export=Influx(path=...)); both are importable from deisa.dask.export."
+            )
 
         super().__init__(feedback_queue_size, *args, **kwargs)
         # ``set_as_default=False``: Deisa uses ``self.client`` explicitly. Left as the default it would hold
@@ -115,12 +154,185 @@ class Deisa(IDeisa):
         # topic handler builds the per-callback dispatch view from these descriptors.
         self._callback_reductions: Dict[Deisa.Callback_id, Dict[str, List[Tuple[str, str, Tuple[int, ...], str]]]] = {}
 
+    def _set_exporter(self, exporter: Optional[Exporter]) -> None:
+        """Attach and start the metric exporter — or detach it when ``exporter`` is ``None``.
+
+        The single place that owns the export state, so the default (``export=None``) really is inert: no exporter,
+        no store, no threads, and the built-in metric counters stay empty. ``exporter.start()`` is the fail-fast
+        point of the exporter contract (see :class:`~deisa.dask.export.base.Exporter`), hence it is called here,
+        from the constructor, rather than lazily on the first sample.
+
+        - ``:param exporter:`` The resolved exporter, or ``None`` to disable export.
+        """
+        self._exporter = exporter
+        self._store: Optional[SampleStore] = SampleStore() if exporter is not None else None
+        # Built-in metric state: cumulative per-array/per-callback counters and the pending timestep arrivals
+        # (``(array, timestep) -> monotonic arrival time``), consumed by the callback of that same timestep. The
+        # topic handler (event-loop thread) and the callback threads touch this state concurrently, hence the lock.
+        self._metrics_lock = threading.Lock()
+        self._chunks_received: Dict[str, int] = {}
+        self._bytes_received: Dict[str, int] = {}
+        self._callback_exceptions: Dict[str, int] = {}
+        self._timestep_arrival: "collections.OrderedDict[Tuple[str, int], float]" = collections.OrderedDict()
+        if exporter is not None:
+            exporter.start()
+
+    def _stop_exporter(self) -> None:
+        """Stop and detach the exporter, if any. Idempotent; never raises (the contract's log-and-degrade)."""
+        # ``getattr``: ``__del__`` also runs for a Deisa whose constructor raised before the exporter existed.
+        exporter = getattr(self, "_exporter", None)
+        self._exporter = None
+        if exporter is not None:
+            exporter.stop()
+
+    def export(self, key: str, value: Any, *, timestep: int) -> None:
+        """
+        Records one metric sample for the active export backend (Grafana via Prometheus or InfluxDB).
+
+        Call this from inside an analysis callback to publish a result. The sample is automatically tagged with
+        the running ``callback`` and the ``array`` that triggered it, so user keys stay flat.
+
+        Inert when the client was built without ``export=...``: the call is a no-op (it does not even validate its
+        arguments), so analysis code can call ``export`` unconditionally.
+
+        - ``:param key:`` Metric name, matching ``[a-zA-Z_][a-zA-Z0-9_]*`` (a Prometheus metric name that is also
+        an Influx measurement, so no escaping is needed downstream). - ``:param value:`` Scalar value: int, float,
+        bool or a numpy scalar, coerced to float. Arrays/lists raise ``TypeError`` — reduce first. - ``:param
+        timestep:`` REQUIRED keyword-only simulation timestep the value belongs to. It is never inferred: a window
+        aggregate spanning several timesteps must be labelled explicitly by the user. - ``:raises ValueError:``
+        ``key`` is not a valid metric name. - ``:raises TypeError:`` ``value`` is not a real scalar, or
+        ``timestep`` is not an int.
+        """
+        if self._exporter is None:
+            return
+        key = validate_key(key)
+        float_value = coerce_value(value)
+        timestep = coerce_timestep(timestep)
+        callback, array = EXPORT_CONTEXT.get()
+        tags = {
+            name: tag_value for name, tag_value in (("callback", callback), ("array", array)) if tag_value is not None
+        }
+        self._write_sample(key, float_value, timestep=timestep, tags=tags)
+
+    def _write_sample(self, key: str, value: float, *, timestep: int, tags: Optional[Dict[str, str]] = None) -> None:
+        """Write one sample to the store and hand the new records to the exporter.
+
+        The single choke point of the write path: it degrades instead of raising (decision #5), so neither a store
+        problem nor a backend failure can kill the analysis. A no-op when export is disabled.
+
+        - ``:param key:`` Metric name. - ``:param value:`` Numeric value. - ``:param timestep:`` Simulation
+        timestep the value belongs to. - ``:param tags:`` Label set (``callback``, ``array``).
+        """
+        store, exporter = self._store, self._exporter
+        if store is None or exporter is None:
+            return
+        try:
+            store.write(key, value, timestep=timestep, tags=tags)
+            exporter.export(store)
+        except Exception as e:
+            logger.error(f"_write_sample: dropping sample key={key!r}: {e}", exc_info=True)
+
+    def _on_timestep_received(self, array_name: str, timestep: int, futures_entries: Collection[Any]) -> None:
+        """Record the built-in per-array metrics of one received timestep.
+
+        Called by the topic handler when an array's event arrives (client-side only: the simulation process and
+        the bridges are untouched). Records the simulation clock (``deisa_timestep``), the cumulative chunks and
+        bytes received, and remembers the arrival time used by ``deisa_timestep_lag_seconds``.
+
+        - ``:param array_name:`` Array the event is for. - ``:param timestep:`` The event's iteration. - ``:param
+        futures_entries:`` The event's futures entries (one per chunk, or per chunk and reduction when
+        precomputed).
+        """
+        if self._exporter is None:
+            return
+        try:
+            chunks, nbytes = _payload_stats(futures_entries)
+        except Exception as e:
+            logger.error(f"_on_timestep_received: could not measure array={array_name!r}: {e}", exc_info=True)
+            return
+        with self._metrics_lock:
+            # Key by ``(array, timestep)``: the next event of the same array may already arrive while the callback
+            # of this one is still running (the normal pipelined case), and it must not overwrite this arrival.
+            arrival_key = (array_name, timestep)
+            self._timestep_arrival.pop(arrival_key, None)
+            self._timestep_arrival[arrival_key] = time.monotonic()
+            while len(self._timestep_arrival) > MAX_TRACKED_TIMESTEP_ARRIVALS:
+                self._timestep_arrival.popitem(last=False)  # oldest unconsumed arrival (no callback ever ran)
+            self._chunks_received[array_name] = self._chunks_received.get(array_name, 0) + chunks
+            self._bytes_received[array_name] = self._bytes_received.get(array_name, 0) + nbytes
+            total_chunks = self._chunks_received[array_name]
+            total_bytes = self._bytes_received[array_name]
+        tags = {"array": array_name}
+        self._write_sample(METRIC_TIMESTEP, float(timestep), timestep=timestep, tags=tags)
+        self._write_sample(METRIC_CHUNKS_RECEIVED, float(total_chunks), timestep=timestep, tags=tags)
+        self._write_sample(METRIC_BYTES_RECEIVED, float(total_bytes), timestep=timestep, tags=tags)
+
+    def _record_callback_completion(
+        self, callback_name: str, array_name: str, timestep: int, started_at: float
+    ) -> None:
+        """Record a finished callback's duration, and the lag between timestep arrival and completion.
+
+        The lag is measured against the arrival of *this* ``(array, timestep)`` event, which is consumed here, so
+        a pipelined event (t+1 arriving while callback t runs) does not steal or drop either sample.
+
+        - ``:param callback_name:`` Name of the callback that ran. - ``:param array_name:`` Array whose event
+        triggered the callback. - ``:param timestep:`` The delivered timestep. - ``:param started_at:``
+        ``time.monotonic()`` taken when the callback started.
+        """
+        if self._exporter is None:
+            return
+        completed_at = time.monotonic()
+        with self._metrics_lock:
+            arrival_at = self._timestep_arrival.pop((array_name, timestep), None)
+            exceptions = self._callback_exceptions.get(callback_name, 0)
+        tags = {"callback": callback_name, "array": array_name}
+        self._write_sample(METRIC_CALLBACK_DURATION, completed_at - started_at, timestep=timestep, tags=tags)
+        if arrival_at is not None:
+            self._write_sample(METRIC_TIMESTEP_LAG, completed_at - arrival_at, timestep=timestep, tags=tags)
+        # Counter baseline: the failure path only writes ``deisa_callback_exceptions_total`` when a callback
+        # actually raises, so a clean run would have no such series at all and the dashboard panel would show
+        # "No data". Emit the counter's current cumulative value (0 until the first failure) for every finished
+        # callback, with the same ``callback``/``array`` labels as the failure path, so the series always exists.
+        # The failure path still writes the incremented value for the same ``(callback, timestep)`` afterwards.
+        self._write_sample(METRIC_CALLBACK_EXCEPTIONS, float(exceptions), timestep=timestep, tags=tags)
+
+    def _record_callback_exception(self, callback_name: str, array_name: str, timestep: int) -> None:
+        """Count one callback exception for ``deisa_callback_exceptions_total``.
+
+        - ``:param callback_name:`` Name of the failing callback. - ``:param array_name:`` Array whose event
+        delivered the callback. - ``:param timestep:`` The delivered timestep.
+        """
+        if self._exporter is None:
+            return
+        with self._metrics_lock:
+            self._callback_exceptions[callback_name] = self._callback_exceptions.get(callback_name, 0) + 1
+            total = self._callback_exceptions[callback_name]
+        self._write_sample(
+            METRIC_CALLBACK_EXCEPTIONS,
+            float(total),
+            timestep=timestep,
+            tags={"callback": callback_name, "array": array_name},
+        )
+
+    @staticmethod
+    def _callback_name(cb_data: Dict[str, Any], callback_id: Any) -> str:
+        """Best label for a registered callback: its function name, else its callback id.
+
+        - ``:param cb_data:`` The registered callback payload. - ``:param callback_id:`` Its id, used as fallback.
+        """
+        return getattr(cb_data.get("callback"), "__name__", None) or str(callback_id)
+
     def __del__(self):
         try:
-            if self.client:
+            self._stop_exporter()
+        except Exception as e:
+            logger.error(f"Could not cleanly stop the metric exporter. exception={e}")
+        try:
+            # ``getattr``: ``__del__`` also runs for a Deisa whose constructor raised before these existed.
+            if getattr(self, "client", None):
                 self.client.close()
             # delete Futures
-            if self._callbacks:
+            if getattr(self, "_callbacks", None):
                 for cb in self._callbacks.values():
                     for a in cb["state"].values():
                         a["window"].clear()
@@ -283,10 +495,16 @@ class Deisa(IDeisa):
                 f"use the legacy full-chunk scatter path."
             )
         else:
-            # Single analysis pass for all arrays (cross-array callbacks work because the method takes the full {name:
-            # stub} dict). Each BranchSpec carries its source array (``input_name``); branches are grouped per array in
-            # memory, so each bridge fetches only its own array's branches (filed per cycle by ``execute_callbacks``).
-            branches = _analyze_callback_for_branches(callback, self.arrays_metadata)
+            # Single analysis pass over the arrays THIS callback is registered on, in registration order: the analyzer
+            # binds the callback's parameters positionally to that mapping, so handing it the client's whole
+            # ``arrays_metadata`` would analyse a single-array callback against every announced array -- attributing its
+            # reductions to whichever array came first (``temperature`` in a temperature+pressure run) and leaving the
+            # array it was actually registered on without branches. Each BranchSpec carries its source array
+            # (``input_name``); branches are grouped per array in memory, so each bridge fetches only its own array's
+            # branches (filed per cycle by ``execute_callbacks``).
+            branches = _analyze_callback_for_branches(
+                callback, {name: self.arrays_metadata[name] for name in array_names}
+            )
             if not branches:
                 logger.debug(
                     f"_register_callback_impl: callback {callback.__name__!r} produced no precomputable branches "
@@ -509,6 +727,9 @@ class Deisa(IDeisa):
 
                 _weak_self.__update_futures_ownership(futures)
 
+                # Built-in metrics for this array's timestep arrival (no-op unless export is enabled).
+                _weak_self._on_timestep_received(array_name, iteration, futures)
+
                 precomputed = payload.get("precomputed")
                 if precomputed:
                     # Precompute path: one ``futures`` entry per (bridge, reduction); group by ``output_key`` and
@@ -545,7 +766,17 @@ class Deisa(IDeisa):
                         finalize = partial_futures[0].get("finalize")
                         partial_shape = partial_futures[0]["shape"]
                         partial_dtype = partial_futures[0]["dtype"]
-                        reduction_axes_hint = partial_futures[0].get("chunk_axis")
+                        # Reduction geometry of the DELIVERED array: the branch's recorded runtime reduction axes, NOT
+                        # the stub's chunk axis. The two differ exactly for a window read (``latest = window[-1]``):
+                        # the stub's chunk stage reduces a single tier axis (its getitem stands for the frame pick,
+                        # not for a data slice), while the callback's reduction runs over the whole delivered array,
+                        # i.e. over ALL data axes. Combining with the chunk axis folded only that one tier axis and
+                        # delivered an axis partial ((64,) instead of a 0-dim scalar), which broke every downstream
+                        # ``float(latest.mean().compute())`` with "only 0-dimensional arrays can be converted".
+                        spec = _weak_self._branch_spec_for(array_name, output_key)
+                        reduction_axes_hint = (
+                            spec.reduction_axes if spec is not None else partial_futures[0].get("chunk_axis")
+                        )
                         op_name = partial_futures[0].get("op_name")
                         # Every bridge must ship its partial for every reduction. A missing partial silently corrupts
                         # the combined result (stacks shrink, n-totals lose a bridge). Refuse loudly.
@@ -561,7 +792,6 @@ class Deisa(IDeisa):
                             # summaries only. The root is where n_components/whiten are applied -- never on a bridge --
                             # so what the callback receives is the exact pooled PCA, truncated to the requested
                             # components at the last possible moment.
-                            spec = _weak_self._branch_spec_for(array_name, output_key)
                             combined_by_key[output_key] = _combine_pca_summaries(
                                 partial_futures,
                                 config=(dict(spec.summary_config) if spec is not None else {}),
@@ -645,7 +875,9 @@ class Deisa(IDeisa):
                     try:
                         _weak_self._process_callback(callback_id, cb_data, array_name, cb_darr, iteration)
                     except Exception as e:
-                        _weak_self._handle_callback_exception(callback_id, cb_data, e)
+                        _weak_self._handle_callback_exception(
+                            callback_id, cb_data, e, array_name=array_name, timestep=iteration
+                        )
 
             except Exception as e:
                 logger.error(f"topic_handler: topic handler error array_name={array_name}, e={e}")
@@ -759,6 +991,7 @@ class Deisa(IDeisa):
 
     def _process_callback(self, callback_id, cb_data, array_name: str, darr: da.Array | DeisaArray, iteration: int):
         state = cb_data["state"]
+        callback_name = self._callback_name(cb_data, callback_id)
 
         # Update the sliding window for the modified array.
         entry = state[array_name]
@@ -788,13 +1021,24 @@ class Deisa(IDeisa):
                 def _invoke_callback():
                     # Scope it: bare ``.compute()`` must hit the client owning the delivered futures, else a foreign
                     # client releases the scatter keys mid-callback; ``as_current`` is context-local, restores on exit.
-                    with self.client.as_current():
-                        cb_data["callback"](*windows)
+                    # The export context is set for the same reason: ``Deisa.export`` tags the user's samples with
+                    # the running callback and the array that triggered it, without the callback plumbing any of it.
+                    # Guarded on the exporter so ``export=None`` really adds nothing to the callback path (no
+                    # ContextVar set/reset, no clock reads).
+                    token = EXPORT_CONTEXT.set((callback_name, array_name)) if self._exporter is not None else None
+                    started_at = time.monotonic() if token is not None else 0.0
+                    try:
+                        with self.client.as_current():
+                            cb_data["callback"](*windows)
+                    finally:
+                        if token is not None:
+                            EXPORT_CONTEXT.reset(token)
+                            self._record_callback_completion(callback_name, array_name, iteration, started_at)
 
                 try:
                     await asyncio.to_thread(_invoke_callback)
                 except Exception as ex:
-                    self._handle_callback_exception(callback_id, cb_data, ex)
+                    self._handle_callback_exception(callback_id, cb_data, ex, array_name=array_name, timestep=iteration)
 
             def _free_windows(_):
                 for name, (first_elem, was_full) in zip(ordered_array_names, pre_cb_exec_info):
@@ -824,7 +1068,9 @@ class Deisa(IDeisa):
                 for name in ordered_array_names:
                     state[name]["changed"] = False
 
-    def _handle_callback_exception(self, callback_id, cb_data, ex):
+    def _handle_callback_exception(self, callback_id, cb_data, ex, *, array_name: str = "", timestep: int = 0):
+        # Count the exception first: the exception handler itself may unregister the callback.
+        self._record_callback_exception(self._callback_name(cb_data, callback_id), array_name, timestep)
         try:
             handler = cb_data["exception_handler"]
             if handler:
@@ -1013,3 +1259,24 @@ def _grid_extent_from_positions(positions: Collection[Tuple[int, ...]]) -> Optio
             "must carry one coordinate per data axis."
         )
     return tuple(max(c[axis] for c in coords) + 1 for axis in range(ndim))
+
+
+def _payload_stats(futures_entries: Collection[Any]) -> Tuple[int, int]:
+    """Number of distinct chunks and received bytes implied by a topic event's futures entries.
+
+    Entries carry ``chunk_position``, ``shape`` and ``dtype`` on both delivery paths, so the chunk count is one per
+    bridge (not one per reduction: the precompute path ships several entries per chunk) and the byte count is the
+    size of what actually crossed the wire -- the full chunks, or the precomputed partials.
+
+    - ``:param futures_entries:`` The event's futures entries.
+    - ``:return:`` ``(chunks, bytes)``.
+    """
+    positions = set()
+    nbytes = 0
+    for entry in futures_entries:
+        positions.add(tuple(entry.get("chunk_position") or ()))
+        shape = entry.get("shape")
+        dtype = entry.get("dtype")
+        if shape and dtype is not None:
+            nbytes += int(np.prod(shape)) * np.dtype(dtype).itemsize
+    return len(positions), nbytes

@@ -1,0 +1,14 @@
+apiVersion: 1
+
+# Load every dashboard JSON in the mounted directory (deisa.json is the bundled one).
+providers:
+  - name: deisa
+    orgId: 1
+    folder: deisa-dask
+    folderUid: deisa-dashboards
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards

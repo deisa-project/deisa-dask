@@ -64,6 +64,12 @@ A complete runnable example lives in [`example/getting-started/`](example/gettin
 It runs a 4-rank MPI simulation that pushes a 2-D Gaussian field each timestep,
 and an analytics process that sums and plots the latest field.
 
+To watch a run in Grafana, [`example/grafana/`](example/grafana/) streams callback
+results with `deisa.export(...)` to Prometheus (or to an Influx line-protocol
+file for offline machines), with a provisioned Grafana dashboard. See
+[Metrics & Grafana](site/content/docs/metrics.md) for the API and the three run
+environments (local stack, user cluster, restricted supercomputer).
+
 **Simulation side** (`simulation.py`) — create a `Bridge`, describe your arrays,
 and send each timestep:
 

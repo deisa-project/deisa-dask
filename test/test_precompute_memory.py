@@ -58,16 +58,21 @@ def _largest_key_per_worker(per_worker: Dict[str, Dict[str, Any]]) -> Dict[str, 
     return out
 
 
-def _make_callback(op: str, callback_results: List[float]) -> Callable:
-    """Compile ``def _cb(window): ...`` reducing ``window[-1]`` via ``arr.<op>()``.
+def _make_callback(op: str, callback_results: List[float], param: str = "window") -> Callable:
+    """Compile ``def _cb(<param>): ...`` reducing ``<param>[-1]`` via ``arr.<op>()``.
 
     Mirrors ``test_chain.py::_make_callback``: the snippet is built with ``compile``/``exec`` and the source is
     attached via ``__source__`` so the AST-based precompute analyzer can read the reduction op. The extra
     ``callback_results`` override lets the closure append into the test's list (callbacks run in-process on the Deisa
-    event loop).
+    event loop). ``param`` is the window parameter's name, which the analyzer uses to classify the read: keep the
+    default ``window`` unless a test pins a specific spelling (``pressures`` is what the grafana example uses and it
+    takes the window-read classification).
     """
     src = textwrap.dedent(
-        f"def _cb(window):\n    arr = window[-1]\n    s = arr.{op}().compute()\n    callback_results.append(float(s))\n"
+        f"def _cb({param}):\n"
+        f"    arr = {param}[-1]\n"
+        f"    s = arr.{op}().compute()\n"
+        f"    callback_results.append(float(s))\n"
     )
     scope: Dict[str, Any] = {"callback_results": callback_results}
     code = compile(src, f"<test_precompute_memory:{op}>", "exec")
@@ -105,6 +110,24 @@ def env_setup_2workers():
     cluster.wait_for_workers(2, timeout=20)
     os.environ["DEISA_DASK_SCHEDULER_ADDRESS"] = cluster.scheduler_address
     client = Client(cluster, name="env_setup_2workers")
+    yield client, cluster
+    client.close()
+    cluster.close()
+
+
+@pytest.fixture(scope="function")
+def env_setup_4threads():
+    """Two-worker LocalCluster, two threads each: enough slots for a ``(2, 2)`` FakeComm rank grid."""
+    cluster = LocalCluster(
+        n_workers=2,
+        threads_per_worker=2,
+        processes=True,
+        dashboard_address=":0",
+        worker_dashboard_address=":0",
+    )
+    cluster.wait_for_workers(2, timeout=20)
+    os.environ["DEISA_DASK_SCHEDULER_ADDRESS"] = cluster.scheduler_address
+    client = Client(cluster, name="env_setup_4threads")
     yield client, cluster
     client.close()
     cluster.close()
@@ -211,6 +234,53 @@ class TestPrecomputeMemory:
         # TestSimulation.__del__ closes the bridges via async_close_bridges,
         # which handles the lifecycle. Calling execute_callbacks() here would
         # hang waiting for a bridge-done event that only fires on close.
+
+    @pytest.mark.parametrize("op", ["mean", "std"])
+    @pytest.mark.parametrize("mpi_parallelism", [(2, 2), (2, 1)])
+    def test_full_reduction_delivers_zero_dim_scalar_on_even_grids(self, env_setup_4threads, op, mpi_parallelism):
+        """``float(latest.<op>().compute())`` must work on an even ``(2, 2)`` grid, not only on ``(2, 1)``.
+
+        The callback names its window parameter ``pressures`` -- the grafana example's spelling, which the analyzer
+        classifies as a window read: its per-bridge partial folds only ONE tier axis (shape ``(1, chunk_width)``)
+        while the branch's reduction axes are ``()`` (the callback reduces the whole delivered array). Before the
+        fix, ``_make_topic_handler`` combined with the stub chunk axis, delivered an axis partial, and this exact
+        callback raised ``TypeError: only 0-dimensional arrays can be converted to Python scalars`` on EVERY
+        timestep, so no value was ever produced (t_b103802c). ``std`` pins the ``moment`` two-phase path; ``sum`` /
+        ``max`` are untouched by the change and stay covered by ``test_precompute_worker_only_sees_partials``.
+        """
+        client, cluster = env_setup_4threads
+        grid = 64
+        chunk_shape = (grid // mpi_parallelism[0], grid // mpi_parallelism[1])
+        array_name = "pressure"
+
+        sim = TestSimulation(
+            client,
+            mpi_parallelism=mpi_parallelism,
+            arrays_metadata={array_name: {"global_shape": (grid, grid), "chunk_shape": chunk_shape}},
+            wait_for_go=False,
+        )
+        deisa = Deisa(wait_for_go=False)
+
+        callback_results: List[float] = []
+        callback_errors: List[BaseException] = []
+
+        deisa.register(array_name, exception_handler=callback_errors.append)(
+            _make_callback(op, callback_results, param="pressures")
+        )
+        time.sleep(0.5)
+
+        global_data = sim.generate_data(array_name, iteration=1, update_workers=True)
+        assert wait_for(lambda: callback_results or callback_errors, timeout=30), "callback was not called within 30s"
+        assert not callback_errors, (
+            f"callback raised {callback_errors!r}: the precomputed {op} on grid {mpi_parallelism} was not delivered "
+            f"as a 0-dim scalar"
+        )
+        assert len(callback_results) == 1, f"Expected exactly one callback invocation, got {len(callback_results)}"
+
+        truth = {"mean": np.mean, "std": np.std}[op](global_data)
+        assert np.isclose(callback_results[0], truth, rtol=1e-5, atol=1e-9), (
+            f"callback result {callback_results[0]!r} is not the true {op!r} of the global data (expected {truth!r})"
+        )
 
     def test_no_precompute_worker_sees_full_chunk(self, env_setup_2workers):
         """Control test: WITHOUT precompute, the full chunk should land on
