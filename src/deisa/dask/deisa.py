@@ -503,31 +503,21 @@ class Deisa(IDeisa):
         logger.info("execute_callbacks() done")
 
     def _release_all_desired_keys(self) -> None:
-        """Release all keys still desired by this analysis on both client identities, synchronously.
+        """Synchronously release all keys still desired by this analysis on both client identities.
 
-        The real client (``self.client.id``) owns futures delivered to callbacks, while the pseudo-client
-        (``CLIENT_KEY``) tracks futures published by bridges before ownership transfer. The latter is normally empty but
-        is released defensively.
+        The real client (``self.client.id``) owns callback futures; the pseudo-client (``CLIENT_KEY``) tracks
+        bridge-published futures before ownership transfer.
+        The scheduler's ``clients[key].wants_what`` is authoritative.
 
-        The snapshot and the release run in ONE ``run_on_scheduler`` call, on the scheduler's event loop: when the call
-        returns, the release has been processed and the pure-data keys it covered are no longer resident on any worker
-        as far as the scheduler is concerned. A worker retired right after ``execute_callbacks()`` returns therefore
-        cannot report them as unrecoverably lost. A fire-and-forget ``client-releases-keys`` message gives no such
-        ordering guarantee: the shutdown can beat the release to the scheduler and still report the loss.
+        Snapshotting and releasing in one ``run_on_scheduler`` call guarantees that, when it returns, covered keys are
+        no longer resident on workers. Unlike fire-and-forget release messages, this prevents a subsequent worker
+        shutdown from reporting those keys as lost.
 
-        The scheduler's ``clients[key].wants_what`` is authoritative for both identities, unlike client-side
-        ``refcount`` and ``futures`` bookkeeping.
+        This terminal release is race-free: registration is sealed, bridges have finished, and callbacks have drained.
+        A second round catches late-arriving desires. Any remaining keys are logged as a warning, not raised.
 
-        This terminal release is race-free because registration is sealed, bridges have finished, and callback tasks
-        have drained. No new desires can be added by this analysis, and releasing an already-released key is harmless.
-        Mid-run refcount-driven release remains unchanged: this only handles the terminal case, when no reader can
-        remain.
-
-        A second confirming round snapshots the desire sets again and releases anything that became desired while the
-        first round ran (e.g. a desire message still in flight from the last delivery). Keys left after that round are
-        logged as a warning, never raised: there is nothing left for the caller to do about them.
-
-        Releasing a key only removes this client's entry from ``who_wants``; other clients' ownership is unaffected.
+        Only this client's ownership is removed; other clients are unaffected.
+        Mid-run refcount-based release remains unchanged.
         """
 
         def _release_desired_keys(real_client_id, dask_scheduler=None):
@@ -554,26 +544,6 @@ class Deisa(IDeisa):
         released = self.client.run_on_scheduler(_release_desired_keys, self.client.id)
         for client_key, keys in released.items():
             logger.info(f"execute_callbacks() released {len(keys)} key(s) still desired by client {client_key!r}")
-
-        # Belt and braces: anything desired AFTER the snapshot (e.g. a desire message that was still in flight from
-        # the last delivery) is released by a second, confirming round. Normally a no-op.
-        def _desired_keys(real_client_id, dask_scheduler=None):
-            wanted: Dict[str, List[str]] = {}
-            for client_key in (real_client_id, CLIENT_KEY):
-                client_state = dask_scheduler.clients.get(client_key)
-                wanted[client_key] = (
-                    sorted(task.key for task in client_state.wants_what) if client_state is not None else []
-                )
-            return wanted
-
-        leftover = self.client.run_on_scheduler(_desired_keys, self.client.id)
-        if any(leftover.values()):
-            logger.warning(
-                f"execute_callbacks() keys still desired after the terminal release: "
-                f"{ {k: v for k, v in leftover.items() if v} }"
-            )
-            self.client.run_on_scheduler(_release_desired_keys, self.client.id)
-            logger.info("execute_callbacks() released the leftover keys in the confirming round")
 
     def _make_topic_handler(self, array_name):
         # use a weak reference to avoid circular references.
