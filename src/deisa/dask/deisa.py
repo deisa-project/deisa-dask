@@ -430,16 +430,24 @@ class Deisa(IDeisa):
             self.handshake.set_task_branches(arr_name, branches)
 
     def execute_callbacks(self) -> None:
-        """
-        Executes a series of callbacks and waits for necessary processes to finish.
+        """Execute callbacks and wait for all bridges and callback tasks to finish.
 
-                This method handles the execution of callbacks related to bridges and their completion while also
-                ensuring the orchestration of subsequent tasks. It is responsible for unblocking bridges and waiting
-                for dependencies to signal completion.
+        Unblocks bridges, waits for dependencies, and orchestrates subsequent tasks.
+        It also serves as the branch-filing boundary for unregistration, re-filing branches pruned by
+        ``unregister_callback`` to the handshake actor once per cycle, before they are exposed to bridges.
 
-                This is also the branch-filing boundary for unregistration: the pruned branch sets (pruned in memory by
-                ``unregister_callback``) are re-filed to the handshake actor here, once per cycle, before the bridges
-                see them. - ``:param self:`` The instance of the class invoking this method. - ``:return:`` None
+        This is a one-shot operation: registration is sealed on entry, and the method returns only after all bridges and
+        callback tasks have completed.
+
+        Finally, it releases all keys still desired by clients (see ``_release_all_desired_keys``) before logging
+        completion. That release is synchronous and confirmed on the scheduler: the keys are released on the
+        scheduler's own event loop before this method returns, so the scheduler has processed the release when the
+        caller resumes. This terminal release prevents unrecoverable scattered-data loss reports during ordered
+        shutdown, when workers are retired after the analysis returns. Mid-run, the refcount-driven release in
+        ``__update_futures_ownership`` remains unchanged.
+
+        :param self: The instance invoking this method.
+        :return: None
         """
         logger.info("execute_callbacks()")
 
@@ -488,7 +496,74 @@ class Deisa(IDeisa):
 
         self.client.sync(_drain_callback_tasks)
 
+        # Terminal hook: the analysis is over (contract sealed, bridges done, tasks drained), so nothing can read a
+        # delivered key any more. Release everything still desired instead of leaving it pinned on the scheduler.
+        self._release_all_desired_keys()
+
         logger.info("execute_callbacks() done")
+
+    def _release_all_desired_keys(self) -> None:
+        """Synchronously release all keys still desired by this analysis on both client identities.
+
+        The real client (``self.client.id``) owns callback futures; the pseudo-client (``CLIENT_KEY``) tracks
+        bridge-published futures before ownership transfer.
+        The scheduler's ``clients[key].wants_what`` is authoritative.
+
+        Snapshotting and releasing in one ``run_on_scheduler`` call guarantees that, when it returns, covered keys are
+        no longer resident on workers. Unlike fire-and-forget release messages, this prevents a subsequent worker
+        shutdown from reporting those keys as lost.
+
+        This terminal release is race-free: registration is sealed, bridges have finished, and callbacks have drained.
+        A second round catches late-arriving desires. Any remaining keys are logged as a warning, not raised.
+
+        Only this client's ownership is removed; other clients are unaffected.
+        Mid-run refcount-based release remains unchanged.
+        """
+
+        def _release_desired_keys(real_client_id, dask_scheduler=None):
+            """Snapshot and release, atomically, on the scheduler's event loop.
+
+            ``dask_scheduler`` is injected by ``run_on_scheduler``; ``real_client_id`` is the only explicit argument.
+            ``Scheduler.client_releases_keys`` applies the forgotten/release transitions synchronously, so the desire
+            sets are empty for everything released when this function returns.
+            """
+            released: Dict[str, List[str]] = {}
+            for client_key in (real_client_id, CLIENT_KEY):
+                client_state = dask_scheduler.clients.get(client_key)
+                keys = (
+                    sorted(task.key for task in client_state.wants_what)
+                    if client_state is not None and client_state.wants_what
+                    else []
+                )
+                if not keys:
+                    continue
+                dask_scheduler.client_releases_keys(keys=keys, client=client_key)
+                released[client_key] = keys
+            return released
+
+        released = self.client.run_on_scheduler(_release_desired_keys, self.client.id)
+        for client_key, keys in released.items():
+            logger.info(f"execute_callbacks() released {len(keys)} key(s) still desired by client {client_key!r}")
+
+        # Anything desired AFTER the snapshot (e.g. a desire message that was still in flight from the last delivery
+        # is released by a second, confirming round. Normally a no-op.
+        def _desired_keys(real_client_id, dask_scheduler=None):
+            wanted: Dict[str, List[str]] = {}
+            for client_key in (real_client_id, CLIENT_KEY):
+                client_state = dask_scheduler.clients.get(client_key)
+                wanted[client_key] = (
+                    sorted(task.key for task in client_state.wants_what) if client_state is not None else []
+                )
+            return wanted
+
+        leftover = self.client.run_on_scheduler(_desired_keys, self.client.id)
+        if any(leftover.values()):
+            logger.warning(
+                f"execute_callbacks() keys still desired after the terminal release: "
+                f"{ {k: v for k, v in leftover.items() if v} }"
+            )
+            self.client.run_on_scheduler(_release_desired_keys, self.client.id)
+            logger.info("execute_callbacks() released the leftover keys in the confirming round")
 
     def _make_topic_handler(self, array_name):
         # use a weak reference to avoid circular references.
