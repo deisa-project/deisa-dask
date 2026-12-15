@@ -545,6 +545,26 @@ class Deisa(IDeisa):
         for client_key, keys in released.items():
             logger.info(f"execute_callbacks() released {len(keys)} key(s) still desired by client {client_key!r}")
 
+        # Anything desired AFTER the snapshot (e.g. a desire message that was still in flight from the last delivery
+        # is released by a second, confirming round. Normally a no-op.
+        def _desired_keys(real_client_id, dask_scheduler=None):
+            wanted: Dict[str, List[str]] = {}
+            for client_key in (real_client_id, CLIENT_KEY):
+                client_state = dask_scheduler.clients.get(client_key)
+                wanted[client_key] = (
+                    sorted(task.key for task in client_state.wants_what) if client_state is not None else []
+                )
+            return wanted
+
+        leftover = self.client.run_on_scheduler(_desired_keys, self.client.id)
+        if any(leftover.values()):
+            logger.warning(
+                f"execute_callbacks() keys still desired after the terminal release: "
+                f"{ {k: v for k, v in leftover.items() if v} }"
+            )
+            self.client.run_on_scheduler(_release_desired_keys, self.client.id)
+            logger.info("execute_callbacks() released the leftover keys in the confirming round")
+
     def _make_topic_handler(self, array_name):
         # use a weak reference to avoid circular references.
         weak_self = weakref.ref(self)
