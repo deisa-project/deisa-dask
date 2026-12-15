@@ -34,9 +34,9 @@ Types of changes:
   config through the reconnect window.
 - Deisa: the client no longer becomes the process-wide default (`set_as_default=False`); registered callbacks
   run inside `client.as_current()` so a bare `.compute()` resolves to the client owning the delivered futures.
-- Deisa: `execute_callbacks()` now releases every key still desired by the client when it returns, so ordered
-  shutdowns (the worker is retired after the analysis) no longer report unrecoverable scattered-data loss for the
-  final window's precompute partials.
+- Deisa: `execute_callbacks()` now synchronously releases every key still desired by the client on the scheduler
+  before it returns, so ordered shutdowns (the worker is retired after the analysis) no longer report unrecoverable
+  scattered-data loss for the final window's precompute partials.
 - test: `reset_dask_scheduler` fixture now actually restores `dask.config["scheduler"]` after each test.
 
 ### Changed
