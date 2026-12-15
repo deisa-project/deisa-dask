@@ -430,24 +430,22 @@ class Deisa(IDeisa):
             self.handshake.set_task_branches(arr_name, branches)
 
     def execute_callbacks(self) -> None:
-        """
-        Executes a series of callbacks and waits for necessary processes to finish.
+        """Execute callbacks and wait for all bridges and callback tasks to finish.
 
-                This method handles the execution of callbacks related to bridges and their completion while also
-                ensuring the orchestration of subsequent tasks. It is responsible for unblocking bridges and waiting
-                for dependencies to signal completion.
+        Unblocks bridges, waits for dependencies, and orchestrates subsequent tasks.
+        It also serves as the branch-filing boundary for unregistration, re-filing branches pruned by
+        ``unregister_callback`` to the handshake actor once per cycle, before they are exposed to bridges.
 
-                This is also the branch-filing boundary for unregistration: the pruned branch sets (pruned in memory by
-                ``unregister_callback``) are re-filed to the handshake actor here, once per cycle, before the bridges
-                see them. - ``:param self:`` The instance of the class invoking this method. - ``:return:`` None
+        This is a one-shot operation: registration is sealed on entry, and the method returns only after all bridges and
+        callback tasks have completed.
 
-                The call is one-shot: registration is sealed on entry, and it returns only once the bridges are done
-                and every callback task has drained. Nothing can read a delivered key after it returns, so it is also
-                the analysis' terminal hook: it releases every key its clients still desire (see
-                ``_release_all_desired_keys``) before logging completion. An ordered shutdown (the worker is retired
-                after the analysis returns) therefore no longer reports unrecoverable scattered-data loss for the last
-                window's keys. Mid-run, ``__update_futures_ownership``'s refcount-driven release is unchanged: this is
-                the terminal hook it lacked, not a replacement for it.
+        Finally, it releases all keys still desired by clients (see ``_release_all_desired_keys``) before logging
+        completion. This terminal release prevents unrecoverable scattered-data loss reports during ordered shutdown,
+        when workers are retired after the analysis returns. Mid-run, the refcount-driven release in
+        ``__update_futures_ownership`` remains unchanged.
+
+        :param self: The instance invoking this method.
+        :return: None
         """
         logger.info("execute_callbacks()")
 
@@ -503,27 +501,21 @@ class Deisa(IDeisa):
         logger.info("execute_callbacks() done")
 
     def _release_all_desired_keys(self) -> None:
-        """Release every key this analysis still desires, on both of its client identities.
+        """Release all keys still desired by this analysis on both client identities.
 
-        Two identities hold keys on the scheduler:
-        (a) the real client (``self.client.id``), which desires the futures delivered to the callbacks, and
-        (b) the pseudo-client ``CLIENT_KEY``, which the bridges use to publish futures before the topic handler claims
-        them. (b) is normally empty by now (``__update_futures_ownership`` releases each published key when it hands
-        ownership to the real client) and is released defensively.
+        The real client (``self.client.id``) owns futures delivered to callbacks, while the pseudo-client
+        (``CLIENT_KEY``) tracks futures published by bridges before ownership transfer. The latter is normally empty but
+        is released defensively.
 
-        Why the scheduler, and not client-side bookkeeping: ``Client.refcount``/``Client.futures`` only describe the
-        real client, and the pseudo-client has no client-side counterpart at all. The scheduler's
-        ``clients[<key>].wants_what`` is the one place that is authoritative for both, and ``run_on_scheduler`` reads it
-        in a single consistent snapshot on the scheduler's own event loop instead of reconstructing a second, possibly
-        diverging, desire set.
+        The scheduler's ``clients[key].wants_what`` is authoritative for both identities, unlike client-side
+        ``refcount`` and ``futures`` bookkeeping. ``run_on_scheduler`` retrieves both desire sets in a single consistent
+        snapshot on the scheduler's event loop.
 
-        Why this is race-free: ``execute_callbacks`` sealed the registration contract on entry, the bridges have
-        finished and ``_drain_callback_tasks`` confirmed no callback task is pending -- so the snapshot is taken when
-        nothing can add a desire any more, and a release is idempotent for a key already released. Mid-run ordering is
-        untouched: keys are still released only when their client-side ``Future`` dies, which is what #40's refcount
-        design governs; this is only its terminal case, where no reader can exist.
+        This terminal release is race-free because registration is sealed, bridges have finished, and callback tasks
+        have drained. No new desires can be added, and releasing an already-released key is harmless. Mid-run
+        refcount-driven release remains unchanged: this only handles the terminal case, when no reader can remain.
 
-        This is safe for keys other clients also want: releasing only drops this client's entry from ``who_wants``.
+        Releasing a key only removes this client's entry from ``who_wants``; other clients' ownership is unaffected.
         """
 
         def _desired_keys(real_client_id, dask_scheduler=None):
